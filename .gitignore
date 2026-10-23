@@ -1,3 +1,22 @@
+# Visual Studio local settings
+.vs/
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+
+# .NET build output and restored NuGet packages
+[Bb]in/
+[Oo]bj/
+/packages/
+
+# Local measurement queues and generated results
+incoming/
+running/
+done/
+error/
+results/
+
 # Prerequisites
 *.d
 

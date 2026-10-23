@@ -1,6 +1,6 @@
 ﻿using System;
-using System.Windows.Forms;
 
+using System.Windows.Forms;
 namespace DmaCpcWatcherGui
 {
     internal static class Program
@@ -10,7 +10,18 @@ namespace DmaCpcWatcherGui
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm());
+            try
+            {
+                Application.Run(new MainForm());
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    "DmaCpcWatcherGui could not start.\r\n\r\n" + ex.Message,
+                    "DmaCpcWatcherGui startup error",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
         }
     }
 }

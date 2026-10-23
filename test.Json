@@ -1,0 +1,21 @@
+{
+  "sampleName": "NaCl_log_test_001",
+
+  "scanMode": "log",
+  "startHv": 10.0,
+  "stopHv": 8000.0,
+  "pointsPerDecade": 20,
+
+  "dwellTimeSec": 5.0,
+  "settlingTimeSec": 5.0,
+
+  "aoPhysicalChannel": "Dev1/ao0",
+  "aoMinVoltage": 0.0,
+  "aoMaxVoltage": 6.0,
+  "hvAtAoMin": 0.0,
+  "hvAtAoMax": 10000.0,
+
+  "cpcComPort": "COM3",
+  "cpcBaudRate": 115200,
+  "concentrationColumnIndex": 2
+}

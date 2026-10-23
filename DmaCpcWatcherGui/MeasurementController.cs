@@ -9,14 +9,14 @@ using System.Threading.Tasks;
 
 namespace DmaCpcWatcherGui
 {
-    public class MeasurementController
+    public class MeasurementController : IDisposable
     {
         public event EventHandler<string> StatusChanged;
         public event EventHandler<string> LogMessage;
         public event EventHandler<string> CurrentFileChanged;
         public event EventHandler<MeasurementPoint> MeasurementPointReceived;
 
-        private readonly string baseFolder = @"C:\DMA_Measurement";
+        private readonly string baseFolder;
         private readonly string incomingFolder;
         private readonly string runningFolder;
         private readonly string doneFolder;
@@ -25,14 +25,16 @@ namespace DmaCpcWatcherGui
 
         private FileSystemWatcher watcher;
         private CancellationTokenSource cts;
-
-        private bool measurementRunning = false;
-        private readonly object measurementLock = new object();
+        private Task workerTask;
+        private readonly SemaphoreSlim queueSignal = new SemaphoreSlim(0, 1);
+        private readonly object lifecycleLock = new object();
 
         private FlowPidController flowController;
 
         public MeasurementController()
         {
+            AppPaths.EnsureDirectories();
+            baseFolder = AppPaths.DmaRoot;
             incomingFolder = Path.Combine(baseFolder, "incoming");
             runningFolder = Path.Combine(baseFolder, "running");
             doneFolder = Path.Combine(baseFolder, "done");
@@ -53,89 +55,123 @@ namespace DmaCpcWatcherGui
 
         public void StartWatching()
         {
-            cts = new CancellationTokenSource();
-
-            watcher = new FileSystemWatcher
+            lock (lifecycleLock)
             {
-                Path = incomingFolder,
-                Filter = "*.json",
-                NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite,
-                EnableRaisingEvents = true
-            };
+                if (workerTask != null && !workerTask.IsCompleted) return;
 
-            watcher.Created += Watcher_Created;
-            watcher.Renamed += Watcher_Renamed;
+                cts?.Dispose();
+                cts = new CancellationTokenSource();
+                watcher = new FileSystemWatcher
+                {
+                    Path = incomingFolder,
+                    Filter = "*.json",
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite
+                };
+
+                watcher.Created += Watcher_Changed;
+                watcher.Renamed += Watcher_Changed;
+                watcher.EnableRaisingEvents = true;
+                CancellationToken token = cts.Token;
+                workerTask = Task.Run(() => ProcessQueueAsync(token));
+            }
 
             OnStatusChanged("Waiting");
             OnLogMessage("Watching folder: " + incomingFolder);
 
-            ProcessExistingFiles();
+            SignalQueue();
         }
 
-        public void StopWatching()
+        public async Task StopWatchingAsync()
+        {
+            FileSystemWatcher watcherToDispose;
+            CancellationTokenSource ctsToCancel;
+            Task workerToWait;
+
+            lock (lifecycleLock)
+            {
+                watcherToDispose = watcher;
+                watcher = null;
+                ctsToCancel = cts;
+                workerToWait = workerTask;
+            }
+
+            try
+            {
+                if (watcherToDispose != null)
+                {
+                    watcherToDispose.EnableRaisingEvents = false;
+                    watcherToDispose.Created -= Watcher_Changed;
+                    watcherToDispose.Renamed -= Watcher_Changed;
+                    watcherToDispose.Dispose();
+                }
+                ctsToCancel?.Cancel();
+                SignalQueue();
+                if (workerToWait != null)
+                    await workerToWait.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                OnStatusChanged("Error");
+                OnLogMessage("Failed to stop measurement worker: " + ex.Message);
+            }
+            finally
+            {
+                lock (lifecycleLock)
+                {
+                    if (ReferenceEquals(workerTask, workerToWait)) workerTask = null;
+                    if (ReferenceEquals(cts, ctsToCancel)) cts = null;
+                }
+                ctsToCancel?.Dispose();
+                OnStatusChanged("Stopped");
+            }
+        }
+
+        private void Watcher_Changed(object sender, FileSystemEventArgs e)
+        {
+            SignalQueue();
+        }
+
+        private void SignalQueue()
         {
             try
             {
-                cts?.Cancel();
-
-                if (watcher != null)
-                {
-                    watcher.EnableRaisingEvents = false;
-                    watcher.Created -= Watcher_Created;
-                    watcher.Renamed -= Watcher_Renamed;
-                    watcher.Dispose();
-                    watcher = null;
-                }
-
-                OnStatusChanged("Stopped");
+                if (queueSignal.CurrentCount == 0) queueSignal.Release();
             }
-            catch
+            catch (ObjectDisposedException) { }
+        }
+
+        private async Task ProcessQueueAsync(CancellationToken token)
+        {
+            while (true)
             {
-            }
-        }
+                token.ThrowIfCancellationRequested();
+                string filePath = Directory.GetFiles(incomingFolder, "*.json")
+                    .OrderBy(f => f, StringComparer.OrdinalIgnoreCase)
+                    .FirstOrDefault();
 
-        private void Watcher_Created(object sender, FileSystemEventArgs e)
-        {
-            QueueMeasurement(e.FullPath);
-        }
-
-        private void Watcher_Renamed(object sender, RenamedEventArgs e)
-        {
-            QueueMeasurement(e.FullPath);
-        }
-
-        private void ProcessExistingFiles()
-        {
-            string[] files = Directory.GetFiles(incomingFolder, "*.json")
-                                      .OrderBy(f => f)
-                                      .ToArray();
-
-            foreach (string file in files)
-                QueueMeasurement(file);
-        }
-
-        private void QueueMeasurement(string filePath)
-        {
-            Task.Run(() =>
-            {
-                lock (measurementLock)
+                if (filePath == null)
                 {
-                    if (measurementRunning)
-                    {
-                        OnLogMessage("Measurement is already running. File remains in incoming.");
-                        return;
-                    }
-
-                    measurementRunning = true;
+                    await queueSignal.WaitAsync(token).ConfigureAwait(false);
+                    continue;
                 }
 
                 try
                 {
-                    RunMeasurementJob(filePath, cts.Token);
+                    RunMeasurementJob(filePath, token);
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException ex)
                 {
-                    OnLogMessage("Measurement canceled.");
+                    if (token.IsCancellationRequested)
+                    {
+                        OnLogMessage("Measurement canceled by watcher stop.");
+                        throw;
+                    }
+
+                    OnStatusChanged("Error");
+                    OnLogMessage("Measurement canceled at its ESI deadline: " + ex.Message);
                 }
                 catch (Exception ex)
                 {
@@ -144,18 +180,10 @@ namespace DmaCpcWatcherGui
                 }
                 finally
                 {
-                    lock (measurementLock)
-                    {
-                        measurementRunning = false;
-                    }
-
-                    if (cts != null && !cts.IsCancellationRequested)
-                    {
+                    if (!token.IsCancellationRequested)
                         OnStatusChanged("Waiting");
-                        ProcessExistingFiles();
-                    }
                 }
-            });
+            }
         }
 
         private void RunMeasurementJob(string originalFilePath, CancellationToken token)
@@ -188,6 +216,9 @@ namespace DmaCpcWatcherGui
                 if (condition == null)
                     throw new InvalidOperationException("Invalid condition file.");
 
+                if (string.IsNullOrWhiteSpace(condition.CommandId))
+                    condition.CommandId = Path.GetFileNameWithoutExtension(runningPath);
+
                 condition.Validate();
             }
             catch
@@ -214,163 +245,210 @@ namespace DmaCpcWatcherGui
             string timestamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
             string safeName = MakeSafeFileName(c.SampleName);
 
-            string summaryPath = Path.Combine(resultFolder, $"{timestamp}_{safeName}_summary.csv");
-            string rawPath = Path.Combine(resultFolder, $"{timestamp}_{safeName}_raw.csv");
-
-            var summaryWriter = new StreamWriter(summaryPath, false);
-            var rawWriter = new StreamWriter(rawPath, false);
-
-            summaryWriter.WriteLine(
-                "Timestamp,ElapsedSec,StepStartElapsedSec,SettlingEndElapsedSec,DwellEndElapsedSec," +
-                "SampleName,ScanMode,SetHV_V,HV_AO_V," +
-                "MeanConcentration_cm-3,StdConcentration_cm-3,SampleCount," +
-                "FlowSetpoint_Lpm,FlowMeasured_Lpm,FlowControl_AO_V,FlowError_Lpm");
-
-            rawWriter.WriteLine(
-                "Timestamp,ElapsedSec,SampleName,SetHV_V,HV_AO_V," +
-                "Concentration_cm-3,FlowSetpoint_Lpm,FlowMeasured_Lpm,FlowControl_AO_V,FlowError_Lpm,RawLine");
+            string safeCommand = MakeSafeFileName(c.CommandId ?? "command");
+            string summaryPath = Path.Combine(resultFolder, $"{timestamp}_{safeName}_{safeCommand}_summary.csv");
+            string rawPath = Path.Combine(resultFolder, $"{timestamp}_{safeName}_{safeCommand}_raw.csv");
 
             double[] voltages = GenerateScanVoltages(c);
-
-            var hvDaq = new DaqAoController(
-                c.AoPhysicalChannel,
-                c.AoMinVoltage,
-                c.AoMaxVoltage);
-
-            var cpc = new CpcReader(
-                c.CpcComPort,
-                c.CpcBaudRate,
-                c.ConcentrationColumnIndex);
-
-            Stopwatch sw = Stopwatch.StartNew();
-
-            cpc.SetStopwatch(sw);
-
-            try
+            using (var scanCts = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
-                cpc.Start();
-
-                double nextStepStartSec = 0.0;
-
-                foreach (double hv in voltages)
+                if (c.MustCompleteBy.HasValue)
                 {
-                    token.ThrowIfCancellationRequested();
+                    TimeSpan remaining = c.MustCompleteBy.Value - DateTimeOffset.UtcNow;
+                    if (remaining <= TimeSpan.Zero)
+                        throw new OperationCanceledException("DMA deadline had already passed.");
+                    scanCts.CancelAfter(remaining);
+                }
 
-                    WaitUntil(sw, nextStepStartSec, token);
+                RunDmaCpcScanCore(c, voltages, scanCts.Token, summaryPath, rawPath);
+            }
+        }
 
-                    double stepStartSec = sw.Elapsed.TotalSeconds;
-                    double hvAo = ConvertHvToAoVoltage(hv, c);
+        private void RunDmaCpcScanCore(
+            MeasurementCondition c,
+            double[] voltages,
+            CancellationToken token,
+            string summaryPath,
+            string rawPath)
+        {
 
-                    hvDaq.WriteVoltage(hvAo);
+            // StreamWriter / DAQ / CPC をすべて using で確実に解放する。
+            // これをやらないと NI-DAQmx の AO/DO タスクやCOMポートが予約されたまま残り、
+            // 2回目以降の new DaqAoController(...) / new CpcReader(...) で
+            // 「リソースが予約済み」例外が出て error フォルダ行きになる。
+            using (var summaryWriter = new StreamWriter(summaryPath, false))
+            using (var rawWriter = new StreamWriter(rawPath, false))
+            using (var hvDaq = new DaqAoController(
+                       c.AoPhysicalChannel,
+                       c.AoMinVoltage,
+                       c.AoMaxVoltage,
+                       c.DoPhysicalChannel))
+            using (var cpc = new CpcReader(
+                       c.CpcComPort,
+                       c.CpcBaudRate,
+                       c.ConcentrationColumnIndex))
+            {
+                summaryWriter.WriteLine(
+                    "Timestamp,ExperimentId,ConditionId,CommandId,ElapsedSec,StepStartElapsedSec,SettlingEndElapsedSec,DwellEndElapsedSec," +
+                    "SampleName,ScanMode,SetHV_V,HV_AO_V," +
+                    "MeanConcentration_cm-3,StdConcentration_cm-3,SampleCount," +
+                    "FlowSetpoint_Lpm,FlowMeasured_Lpm,FlowControl_AO_V,FlowError_Lpm");
 
-                    OnLogMessage(
-                        $"Set HV = {hv:F3} V, HV AO = {hvAo:F4} V, t = {stepStartSec:F3} s");
+                rawWriter.WriteLine(
+                    "Timestamp,ExperimentId,ConditionId,CommandId,ElapsedSec,SampleName,SetHV_V,HV_AO_V," +
+                    "Concentration_cm-3,FlowSetpoint_Lpm,FlowMeasured_Lpm,FlowControl_AO_V,FlowError_Lpm,RawLine");
 
-                    double settlingEndSec = stepStartSec + c.SettlingTimeSec;
-                    double dwellEndSec = settlingEndSec + c.DwellTimeSec;
+                Stopwatch sw = Stopwatch.StartNew();
 
-                    // 電圧切替直後の過渡応答を捨てる
-                    WaitUntil(sw, settlingEndSec, token);
+                cpc.SetStopwatch(sw);
+                cpc.StreamIntervalSec = 0.5;
 
-                    // 捨て時間中に受けたCPCデータを平均対象から除外
-                    cpc.ClearBuffer();
+                hvDaq.EnableOutput();
 
-                    double[] samples = cpc.CollectSamplesUntil(
-                        endElapsedSec: dwellEndSec,
-                        stopwatch: sw,
-                        stopRequested: () => token.IsCancellationRequested,
-                        rawWriter: rawWriter,
-                        sampleName: c.SampleName,
-                        setHv: hv,
-                        hvAoVoltage: hvAo,
-                        flowController: flowController);
+                try
+                {
+                    cpc.Start();
 
-                    double concentration = samples.Length > 0
-                        ? samples.Average()
-                        : double.NaN;
+                    double nextStepStartSec = 0.0;
 
-                    double std = samples.Length > 1
-                        ? CalculateStd(samples)
-                        : 0.0;
-
-                    double flowSetpoint = double.NaN;
-                    double flowMeasured = double.NaN;
-                    double flowAo = double.NaN;
-                    double flowError = double.NaN;
-
-                    if (flowController != null && flowController.IsRunning)
+                    foreach (double hv in voltages)
                     {
-                        flowController.GetCurrentValues(
-                            out flowSetpoint,
-                            out flowMeasured,
-                            out flowAo,
-                            out flowError);
+                        token.ThrowIfCancellationRequested();
+
+                        WaitUntil(sw, nextStepStartSec, token);
+
+                        double stepStartSec = sw.Elapsed.TotalSeconds;
+                        double hvAo = ConvertHvToAoVoltage(hv, c);
+
+                        hvDaq.WriteVoltage(hvAo);
+
+                        OnLogMessage(
+                            $"Set HV = {hv:F3} V, HV AO = {hvAo:F4} V, t = {stepStartSec:F3} s");
+
+                        double settlingEndSec = stepStartSec + c.SettlingTimeSec;
+                        double dwellEndSec = settlingEndSec + c.DwellTimeSec;
+
+                        // 電圧切替直後の過渡応答を捨てる
+                        WaitUntil(sw, settlingEndSec, token);
+
+                        // 捨て時間中に受けたCPCデータを平均対象から除外
+                        cpc.ClearBuffer();
+
+                        double[] samples = cpc.CollectSamplesUntil(
+                            endElapsedSec: dwellEndSec,
+                            stopwatch: sw,
+                            stopRequested: () => token.IsCancellationRequested,
+                            rawWriter: rawWriter,
+                            experimentId: c.ExperimentId,
+                            conditionId: c.ConditionId,
+                            commandId: c.CommandId,
+                            sampleName: c.SampleName,
+                            setHv: hv,
+                            hvAoVoltage: hvAo,
+                            flowController: flowController);
+                        token.ThrowIfCancellationRequested();
+
+                        double concentration = samples.Length > 0
+                            ? samples.Average()
+                            : double.NaN;
+
+                        double std = samples.Length > 1
+                            ? CalculateStd(samples)
+                            : 0.0;
+
+                        double flowSetpoint = double.NaN;
+                        double flowMeasured = double.NaN;
+                        double flowAo = double.NaN;
+                        double flowError = double.NaN;
+
+                        if (flowController != null && flowController.IsRunning)
+                        {
+                            flowController.GetCurrentValues(
+                                out flowSetpoint,
+                                out flowMeasured,
+                                out flowAo,
+                                out flowError);
+                        }
+
+                        double elapsedSec = sw.Elapsed.TotalSeconds;
+
+                        MeasurementPointReceived?.Invoke(this, new MeasurementPoint
+                        {
+                            Timestamp = DateTime.Now,
+                            ElapsedSec = elapsedSec,
+                            SetHv = hv,
+                            HvAoVoltage = hvAo,
+                            Concentration = concentration,
+                            FlowSetpointLpm = flowSetpoint,
+                            FlowMeasuredLpm = flowMeasured,
+                            FlowControlVoltage = flowAo,
+                            FlowErrorLpm = flowError
+                        });
+
+                        summaryWriter.WriteLine(
+                            $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}," +
+                            $"{Csv(c.ExperimentId)},{Csv(c.ConditionId)},{Csv(c.CommandId)}," +
+                            $"{elapsedSec:F6}," +
+                            $"{stepStartSec:F6}," +
+                            $"{settlingEndSec:F6}," +
+                            $"{dwellEndSec:F6}," +
+                            $"{Csv(c.SampleName)}," +
+                            $"{Csv(c.ScanMode)}," +
+                            $"{hv:F6}," +
+                            $"{hvAo:F6}," +
+                            $"{concentration:G8}," +
+                            $"{std:G8}," +
+                            $"{samples.Length}," +
+                            $"{flowSetpoint:G8}," +
+                            $"{flowMeasured:G8}," +
+                            $"{flowAo:G8}," +
+                            $"{flowError:G8}");
+
+                        summaryWriter.Flush();
+
+                        OnLogMessage(
+                            $"CPC = {concentration:G4} #/cm3, n = {samples.Length}, " +
+                            $"Flow = {flowMeasured:G4} L/min");
+
+                        nextStepStartSec = dwellEndSec;
+                    }
+                }
+                finally
+                {
+                    // 測定終了後はHVだけ0 Vへ戻す
+                    // 流量PIDは止めない
+                    try
+                    {
+                        hvDaq.WriteVoltage(0.0);
+                    }
+                    catch
+                    {
                     }
 
-                    double elapsedSec = sw.Elapsed.TotalSeconds;
-
-                    MeasurementPointReceived?.Invoke(this, new MeasurementPoint
+                    try
                     {
-                        Timestamp = DateTime.Now,
-                        ElapsedSec = elapsedSec,
-                        SetHv = hv,
-                        HvAoVoltage = hvAo,
-                        Concentration = concentration,
-                        FlowSetpointLpm = flowSetpoint,
-                        FlowMeasuredLpm = flowMeasured,
-                        FlowControlVoltage = flowAo,
-                        FlowErrorLpm = flowError
-                    });
+                        cpc.Stop();
+                    }
+                    catch
+                    {
+                    }
 
-                    summaryWriter.WriteLine(
-                        $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}," +
-                        $"{elapsedSec:F6}," +
-                        $"{stepStartSec:F6}," +
-                        $"{settlingEndSec:F6}," +
-                        $"{dwellEndSec:F6}," +
-                        $"{c.SampleName}," +
-                        $"{c.ScanMode}," +
-                        $"{hv:F6}," +
-                        $"{hvAo:F6}," +
-                        $"{concentration:G8}," +
-                        $"{std:G8}," +
-                        $"{samples.Length}," +
-                        $"{flowSetpoint:G8}," +
-                        $"{flowMeasured:G8}," +
-                        $"{flowAo:G8}," +
-                        $"{flowError:G8}");
+                    try
+                    {
+                        hvDaq.DisableOutput();
+                    }
+                    catch
+                    {
 
-                    summaryWriter.Flush();
+                    }
 
-                    OnLogMessage(
-                        $"CPC = {concentration:G4} #/cm3, n = {samples.Length}, " +
-                        $"Flow = {flowMeasured:G4} L/min");
-
-                    nextStepStartSec = dwellEndSec;
+                    OnLogMessage("HV AO set to 0 V. Flow control remains running.");
                 }
             }
-            finally
-            {
-                // 測定終了後はHVだけ0 Vへ戻す
-                // 流量PIDは止めない
-                try
-                {
-                    hvDaq.WriteVoltage(0.0);
-                }
-                catch
-                {
-                }
-
-                try
-                {
-                    cpc.Stop();
-                }
-                catch
-                {
-                }
-
-                OnLogMessage("HV AO set to 0 V. Flow control remains running.");
-            }
+            // ここで using ブロックを抜けるときに
+            // hvDaq.Dispose() / cpc.Dispose() / 各 StreamWriter.Dispose() が呼ばれ、
+            // AO/DOタスク・COMポート・ファイルハンドルが解放される。
+            // → 次のファイルが来たとき同じチャンネルを問題なく再取得できる。
         }
 
         private double[] GenerateScanVoltages(MeasurementCondition c)
@@ -521,15 +599,12 @@ namespace DmaCpcWatcherGui
             {
                 try
                 {
-                    FileStream stream = File.Open(
-                        path,
-                        FileMode.Open,
-                        FileAccess.Read,
-                        FileShare.None);
-
-                    return true;
+                    using (File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                    {
+                        return true;   // using ブロックを抜けるときにハンドルが解放される
+                    }
                 }
-                catch
+                catch (IOException)
                 {
                     Thread.Sleep(200);
                 }
@@ -566,6 +641,18 @@ namespace DmaCpcWatcherGui
                 text = text.Replace(c, '_');
 
             return text;
+        }
+
+        private static string Csv(string text)
+        {
+            string value = text ?? string.Empty;
+            return "\"" + value.Replace("\"", "\"\"") + "\"";
+        }
+
+        public void Dispose()
+        {
+            StopWatchingAsync().GetAwaiter().GetResult();
+            queueSignal.Dispose();
         }
 
         private void OnStatusChanged(string status)

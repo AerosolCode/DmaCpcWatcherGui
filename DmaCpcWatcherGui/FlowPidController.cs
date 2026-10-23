@@ -22,6 +22,8 @@ namespace DmaCpcWatcherGui
 
         private CancellationTokenSource cts;
         private System.Threading.Tasks.Task loopTask;
+        private readonly object lifecycleLock = new object();
+        private volatile bool isRunning;
 
         private double integral = 0.0;
         private double previousError = 0.0;
@@ -33,72 +35,92 @@ namespace DmaCpcWatcherGui
         private double currentControlVoltage;
         private double currentErrorLpm;
 
-        public bool IsRunning { get; private set; }
+        public bool IsRunning => isRunning;
 
         public FlowPidController(FlowControlSettings settings)
         {
             this.settings = settings;
             this.settings.Validate();
 
-            aoTask = new NITask();
-            aoTask.AOChannels.CreateVoltageChannel(
-                settings.FlowAoPhysicalChannel,
-                "",
-                settings.FlowControlMinVoltage,
-                settings.FlowControlMaxVoltage,
-                AOVoltageUnits.Volts);
+            try
+            {
+                aoTask = new NITask();
+                aoTask.AOChannels.CreateVoltageChannel(
+                    settings.FlowAoPhysicalChannel,
+                    "",
+                    settings.FlowControlMinVoltage,
+                    settings.FlowControlMaxVoltage,
+                    AOVoltageUnits.Volts);
 
-            aoWriter = new AnalogSingleChannelWriter(aoTask.Stream);
-            aoTask.Start();
+                aoWriter = new AnalogSingleChannelWriter(aoTask.Stream);
+                aoTask.Start();
 
-            aiTask = new NITask();
-            aiTask.AIChannels.CreateVoltageChannel(
-                settings.FlowAiPhysicalChannel,
-                "",
-                AITerminalConfiguration.Rse,
-                settings.FlowSensorMinVoltage,
-                settings.FlowSensorMaxVoltage,
-                AIVoltageUnits.Volts);
+                aiTask = new NITask();
+                aiTask.AIChannels.CreateVoltageChannel(
+                    settings.FlowAiPhysicalChannel,
+                    "",
+                    AITerminalConfiguration.Rse,
+                    settings.FlowSensorMinVoltage,
+                    settings.FlowSensorMaxVoltage,
+                    AIVoltageUnits.Volts);
 
-            aiReader = new AnalogSingleChannelReader(aiTask.Stream);
-            aiTask.Start();
+                aiReader = new AnalogSingleChannelReader(aiTask.Stream);
+                aiTask.Start();
 
-            currentControlVoltage = Clamp(
-                settings.FlowControlInitialVoltage,
-                settings.FlowControlMinVoltage,
-                settings.FlowControlMaxVoltage);
+                currentControlVoltage = Clamp(
+                    settings.FlowControlInitialVoltage,
+                    settings.FlowControlMinVoltage,
+                    settings.FlowControlMaxVoltage);
 
-            WriteControlVoltage(currentControlVoltage);
+                WriteControlVoltage(currentControlVoltage);
+            }
+            catch
+            {
+                try { aoWriter?.WriteSingleSample(true, 0.0); } catch { }
+                try { aiTask?.Dispose(); } catch { }
+                try { aoTask?.Dispose(); } catch { }
+                throw;
+            }
         }
 
         public void Start()
         {
-            if (IsRunning) return;
-
-            cts = new CancellationTokenSource();
-            IsRunning = true;
-
-            loopTask = System.Threading.Tasks.Task.Run(() => ControlLoop(cts.Token));
+            lock (lifecycleLock)
+            {
+                if (isRunning) return;
+                cts?.Dispose();
+                cts = new CancellationTokenSource();
+                integral = 0.0;
+                previousError = 0.0;
+                hasPreviousError = false;
+                isRunning = true;
+                loopTask = System.Threading.Tasks.Task.Run(() => ControlLoop(cts.Token));
+            }
 
             LogMessage?.Invoke(this, "Flow PID started.");
         }
 
         public void Stop()
         {
-            if (!IsRunning) return;
+            CancellationTokenSource source;
+            System.Threading.Tasks.Task task;
+            lock (lifecycleLock)
+            {
+                source = cts;
+                task = loopTask;
+            }
 
             try
             {
-                cts?.Cancel();
-                loopTask?.Wait(1000);
+                source?.Cancel();
+                task?.Wait();
             }
             catch
             {
             }
 
-            IsRunning = false;
-
-            WriteControlVoltage(0.0);
+            isRunning = false;
+            try { WriteControlVoltage(0.0); } catch { }
 
             LogMessage?.Invoke(this, "Flow PID stopped. Flow AO set to 0 V.");
         }
@@ -106,57 +128,68 @@ namespace DmaCpcWatcherGui
         private void ControlLoop(CancellationToken token)
         {
             double dt = settings.IntervalMs / 1000.0;
-
-            while (!token.IsCancellationRequested)
+            try
             {
-                double sensorVoltage = ReadSensorVoltage();
-                double flow = ConvertSensorVoltageToFlow(sensorVoltage);
-
-                // 前提：制御電圧↑ → 流量↑
-                double error = settings.FlowSetpointLpm - flow;
-
-                integral += error * dt;
-                integral = Clamp(integral, -20.0, 20.0);
-
-                double derivative = 0.0;
-
-                if (hasPreviousError)
-                    derivative = (error - previousError) / dt;
-
-                previousError = error;
-                hasPreviousError = true;
-
-                double delta =
-                    settings.Kp * error +
-                    settings.Ki * integral +
-                    settings.Kd * derivative;
-
-                double newControlVoltage = currentControlVoltage + delta;
-
-                newControlVoltage = Clamp(
-                    newControlVoltage,
-                    settings.FlowControlMinVoltage,
-                    settings.FlowControlMaxVoltage);
-
-                WriteControlVoltage(newControlVoltage);
-
-                lock (valueLock)
+                while (!token.IsCancellationRequested)
                 {
-                    currentFlowLpm = flow;
-                    currentErrorLpm = error;
-                    currentControlVoltage = newControlVoltage;
+                    double sensorVoltage = ReadSensorVoltage();
+                    double flow = ConvertSensorVoltageToFlow(sensorVoltage);
+
+                    // 前提：制御電圧↑ → 流量↑
+                    double error = settings.FlowSetpointLpm - flow;
+
+                    integral += error * dt;
+                    integral = Clamp(integral, -20.0, 20.0);
+
+                    double derivative = 0.0;
+
+                    if (hasPreviousError)
+                        derivative = (error - previousError) / dt;
+
+                    previousError = error;
+                    hasPreviousError = true;
+
+                    double delta =
+                        settings.Kp * error +
+                        settings.Ki * integral +
+                        settings.Kd * derivative;
+
+                    double newControlVoltage = currentControlVoltage + delta;
+
+                    newControlVoltage = Clamp(
+                        newControlVoltage,
+                        settings.FlowControlMinVoltage,
+                        settings.FlowControlMaxVoltage);
+
+                    WriteControlVoltage(newControlVoltage);
+
+                    lock (valueLock)
+                    {
+                        currentFlowLpm = flow;
+                        currentErrorLpm = error;
+                        currentControlVoltage = newControlVoltage;
+                    }
+
+                    FlowStatusUpdated?.Invoke(this, new FlowStatus
+                    {
+                        Timestamp = DateTime.Now,
+                        SetpointLpm = settings.FlowSetpointLpm,
+                        MeasuredLpm = flow,
+                        ControlVoltage = newControlVoltage,
+                        ErrorLpm = error
+                    });
+
+                    if (token.WaitHandle.WaitOne(settings.IntervalMs)) break;
                 }
-
-                FlowStatusUpdated?.Invoke(this, new FlowStatus
-                {
-                    Timestamp = DateTime.Now,
-                    SetpointLpm = settings.FlowSetpointLpm,
-                    MeasuredLpm = flow,
-                    ControlVoltage = newControlVoltage,
-                    ErrorLpm = error
-                });
-
-                Thread.Sleep(settings.IntervalMs);
+            }
+            catch (Exception ex)
+            {
+                LogMessage?.Invoke(this, "Flow PID failed: " + ex.Message);
+            }
+            finally
+            {
+                try { WriteControlVoltage(0.0); } catch { }
+                isRunning = false;
             }
         }
 

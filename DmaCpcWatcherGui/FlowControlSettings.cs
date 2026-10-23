@@ -4,8 +4,8 @@ namespace DmaCpcWatcherGui
 {
     public class FlowControlSettings
     {
-        public string FlowAoPhysicalChannel { get; set; } = "Dev1/ao1";
-        public string FlowAiPhysicalChannel { get; set; } = "Dev1/ai0";
+        public string FlowAoPhysicalChannel { get; set; } = "Dev3/ao1";
+        public string FlowAiPhysicalChannel { get; set; } = "Dev3/ai1";
 
         public double FlowSetpointLpm { get; set; } = 1.0;
 
