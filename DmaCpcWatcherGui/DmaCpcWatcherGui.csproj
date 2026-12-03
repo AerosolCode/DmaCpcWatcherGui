@@ -58,6 +58,7 @@
       <HintPath>..\packages\Newtonsoft.Json.13.0.5-beta1\lib\net45\Newtonsoft.Json.dll</HintPath>
     </Reference>
     <Reference Include="System" />
+    <Reference Include="System.Configuration" />
     <Reference Include="System.Core" />
     <Reference Include="System.Windows.Forms.DataVisualization" />
     <Reference Include="System.Xml.Linq" />
@@ -77,6 +78,7 @@
     <Compile Include="FlowControlSettings.cs" />
     <Compile Include="FlowPidController.cs" />
     <Compile Include="FlowStatus.cs" />
+    <Compile Include="HvShutdown.cs" />
     <Compile Include="MainForm.cs">
       <SubType>Form</SubType>
     </Compile>

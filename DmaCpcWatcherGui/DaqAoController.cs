@@ -4,7 +4,7 @@ using NITask = NationalInstruments.DAQmx.Task;
 
 namespace DmaCpcWatcherGui
 {
-    public sealed class DaqAoController : IDisposable
+    public sealed class DaqAoController : IDisposable, IHvOutput
     {
         private readonly NITask aoTask;
         private readonly NITask doTask;

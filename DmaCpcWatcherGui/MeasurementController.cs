@@ -305,6 +305,10 @@ namespace DmaCpcWatcherGui
 
                 hvDaq.EnableOutput();
 
+                // 走査の終わりの HV の下げ方（既定 OFF＝今の動き）。直前に送った HV を覚えておく。
+                HvRampSettings rampSettings = HvRampSettings.Load(OnLogMessage);
+                double lastHv = 0.0;
+
                 try
                 {
                     cpc.Start();
@@ -321,6 +325,7 @@ namespace DmaCpcWatcherGui
                         double hvAo = ConvertHvToAoVoltage(hv, c);
 
                         hvDaq.WriteVoltage(hvAo);
+                        lastHv = hv;
 
                         OnLogMessage(
                             $"Set HV = {hv:F3} V, HV AO = {hvAo:F4} V, t = {stepStartSec:F3} s");
@@ -417,32 +422,19 @@ namespace DmaCpcWatcherGui
                 {
                     // 測定終了後はHVだけ0 Vへ戻す
                     // 流量PIDは止めない
-                    try
-                    {
-                        hvDaq.WriteVoltage(0.0);
-                    }
-                    catch
-                    {
-                    }
-
-                    try
-                    {
-                        cpc.Stop();
-                    }
-                    catch
-                    {
-                    }
-
-                    try
-                    {
-                        hvDaq.DisableOutput();
-                    }
-                    catch
-                    {
-
-                    }
-
-                    OnLogMessage("HV AO set to 0 V. Flow control remains running.");
+                    // 設定が OFF なら変更前と同じ（0 V → CPC 停止 → 出力無効）。ON なら、その前に段階的に下げる。
+                    // 正常終了・中止・例外のどれでもここを通る。
+                    HvShutdown.ShutDown(
+                        hvDaq,
+                        lastHv,
+                        v => ConvertHvToAoVoltage(v, c),
+                        rampSettings,
+                        () => cpc.Stop(),
+                        OnLogMessage,
+                        sw,
+                        rampLogPath: rawPath.EndsWith("_raw.csv", StringComparison.OrdinalIgnoreCase)
+                            ? rawPath.Substring(0, rawPath.Length - "_raw.csv".Length) + "_hvramp.csv"
+                            : rawPath + ".hvramp.csv");
                 }
             }
             // ここで using ブロックを抜けるときに

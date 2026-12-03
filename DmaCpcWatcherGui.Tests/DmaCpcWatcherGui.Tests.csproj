@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    機器なしの確認用テスト（DmaCpcWatcherGui.sln には入れていない）。
+    実行：dotnet run -c Release（このフォルダで）。
+    本体のソースのうち計測まわり（画面以外）をそのままコンパイルし、NI-DAQmx は Stubs の代用品を使う。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>7.3</LangVersion>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <RootNamespace>DmaCpcWatcherGui.Tests</RootNamespace>
+    <AssemblyName>DmaCpcWatcherGui.Tests</AssemblyName>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <NoWarn>$(NoWarn);CS0162;CS0168;CS0219;CS4014;CS1998</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\DmaCpcWatcherGui\*.cs" Exclude="..\DmaCpcWatcherGui\MainForm*.cs;..\DmaCpcWatcherGui\Program.cs" />
+    <Compile Include="Stubs\*.cs" />
+    <Compile Include="*.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.Configuration" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+</Project>
